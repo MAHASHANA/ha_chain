@@ -47,13 +47,14 @@ async def faucet(
         db.add(wallet)
         await db.flush()
 
-    wallet.balance += amount
+    from decimal import Decimal
+    wallet.balance = Decimal(str(wallet.balance or 0)) + Decimal(str(amount))
     await db.flush()
 
     return {
         "user_id": user_id,
         "currency": wallet.currency,
-        "new_balance": wallet.balance,
+        "new_balance": float(wallet.balance),
         "credited": amount,
     }
 
@@ -146,6 +147,7 @@ async def list_all_payments(
             "currency": p.currency,
             "amount": p.amount,
             "payment_method": p.payment_method,
+            "recipient_info": p.recipient_info,
             "tx_reference": p.tx_reference,
             "status": p.status,
             "executed_at": p.executed_at.isoformat() if p.executed_at else None,

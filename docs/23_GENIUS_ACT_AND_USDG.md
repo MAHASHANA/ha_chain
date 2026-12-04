@@ -1,4 +1,4 @@
-# 22: GENIUS Act Implementation + USDG -- What Actually Changed and What It Means for Ha_Chain
+# 23: GENIUS Act Implementation + USDG -- What Actually Changed and What It Means for Ha_Chain
 
 **Research Date: November 19, 2026**
 **Status: Research analysis, not legal advice. Verify every item against primary sources (Federal Register, OCC bulletins) and a payments lawyer before acting.**

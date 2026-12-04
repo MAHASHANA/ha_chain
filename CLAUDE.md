@@ -195,9 +195,10 @@ Instead of sending money across borders (expensive, slow, regulated), we MATCH p
 - `20_B2C_LEGAL_FRAMEWORK.md` -- USA-India corridor: Ha_Chain is likely a money transmitter; FEMA risk
 - `21_WRONG_VS_RIGHT_AND_HOW_TECH_FIXES_IT.md` -- Hawala's "wrongs" and the tech fixes (FEMA claim corrected)
 - `22_JURISDICTION_AND_FOUNDER_ANALYSIS.md` -- Whose law applies by engine location and founder nationality (US vs Indian founder, GIFT City, non-US corridors)
+- `23_GENIUS_ACT_AND_USDG.md` -- GENIUS Act final rules (OCC, effective Jan 18 2027), USDG facts, USDC vs USDG, compliance rules G-01..G-12
 - `diagrams/ha_chain_overview.excalidraw` -- Visual: matching flow + technical architecture (open at excalidraw.com)
 
-> **Legal reading order:** 20 → 22 → 19 → 18. Doc 07's "loopholes" framing and doc 21's compliance claims overstate the position. Retain qualified counsel before any real-money use.
+> **Legal reading order:** 20 → 22 → 23 → 19 → 18. Doc 07's "loopholes" framing and doc 21's compliance claims overstate the position. Retain qualified counsel before any real-money use.
 
 ### Technical Stack
 - **Backend**: Python FastAPI, PostgreSQL/SQLite, SQLAlchemy async, Redis, Celery

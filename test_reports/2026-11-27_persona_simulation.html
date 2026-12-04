@@ -1,0 +1,324 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ha_Chain Persona Simulation</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: one reading column, like a settlement audit report. Summary first, then each finding with its diagram. */
+:root {
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --ink: #17202b;
+  --muted: #5b6676;
+  --line: #dde2e9;
+  --accent: #1f5fa8;
+  --ok: #1e7f4f;
+  --ok-soft: #e3f3ea;
+  --bad: #c0362c;
+  --bad-soft: #fbe6e3;
+  --warn: #a86a00;
+  --warn-soft: #fbf0d9;
+  --box: #eef1f5;
+  --sans: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #11161d; --surface: #18202a; --ink: #e6ebf1; --muted: #9aa6b5; --line: #2a3542;
+    --accent: #6ea8ec; --ok: #4cc28a; --ok-soft: #173426; --bad: #f0776c; --bad-soft: #3a1d1a;
+    --warn: #e8b04a; --warn-soft: #362a12; --box: #1f2934; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #11161d; --surface: #18202a; --ink: #e6ebf1; --muted: #9aa6b5; --line: #2a3542;
+  --accent: #6ea8ec; --ok: #4cc28a; --ok-soft: #173426; --bad: #f0776c; --bad-soft: #3a1d1a;
+  --warn: #e8b04a; --warn-soft: #362a12; --box: #1f2934; color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body { margin: 0;
+  background: var(--bg); color: var(--ink); font-family: var(--sans); font-size: 15px; line-height: 1.55;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 32px 64px;
+}
+main { max-width: 960px; margin: 0 auto; display: grid; gap: 40px; }
+h1, h2, h3 { text-wrap: balance; line-height: 1.2; margin: 0; }
+h1 { font-size: 30px; font-weight: 700; letter-spacing: -0.01em; }
+h2 { font-size: 21px; font-weight: 600; }
+h3 { font-size: 15px; font-weight: 600; }
+p { margin: 0; max-width: 68ch; }
+.eyebrow { font-family: var(--mono); font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+.mono, code { font-family: var(--mono); font-size: 0.9em; }
+.num { font-variant-numeric: tabular-nums; }
+section { display: grid; gap: 16px; }
+.lede { color: var(--muted); }
+.meta { display: flex; flex-wrap: wrap; gap: 8px 24px; font-size: 13px; color: var(--muted); }
+.meta b { color: var(--ink); font-weight: 500; }
+
+/* scorecard */
+.score { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 20px; display: grid; gap: 14px; }
+.scorebar { display: flex; height: 14px; border-radius: 7px; overflow: hidden; gap: 2px; }
+.scorebar span { display: block; }
+.legend { display: flex; flex-wrap: wrap; gap: 8px 22px; font-size: 14px; }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: 0; }
+.callout { border-left: 3px solid var(--warn); background: var(--warn-soft); padding: 12px 14px; border-radius: 0 6px 6px 0; font-size: 14px; }
+
+/* pills */
+.pill { display: inline-block; font-family: var(--mono); font-size: 11px; font-weight: 500; letter-spacing: 0.04em; text-transform: uppercase; padding: 2px 8px; border-radius: 999px; white-space: nowrap; }
+.pass { color: var(--ok); background: var(--ok-soft); }
+.fail { color: var(--bad); background: var(--bad-soft); }
+.nt { color: var(--warn); background: var(--warn-soft); }
+
+/* figure cards */
+figure { margin: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 20px; display: grid; gap: 12px; min-width: 0; }
+figcaption { font-size: 13px; color: var(--muted); }
+.svgwrap { overflow-x: auto; }
+svg text { font-family: var(--sans); }
+.twin { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+@media (max-width: 760px) { .twin { grid-template-columns: 1fr; } }
+
+/* persona bars */
+.bars { display: grid; gap: 6px; }
+.bar-row { display: grid; grid-template-columns: 128px 74px 1fr 46px; gap: 10px; align-items: center; font-size: 13px; }
+.bar-row .who { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bar-row .pair { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+.track { height: 12px; background: var(--box); border-radius: 3px; overflow: hidden; position: relative; }
+.fill { height: 100%; }
+.pct { font-family: var(--mono); font-size: 12px; text-align: right; font-variant-numeric: tabular-nums; }
+.flag { color: var(--bad); font-weight: 600; }
+@media (max-width: 520px) { .bar-row { grid-template-columns: 96px 1fr 40px; } .bar-row .pair { display: none; } }
+
+/* tables */
+.tablewrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
+table { border-collapse: collapse; width: 100%; font-size: 13px; min-width: 680px; }
+th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-family: var(--mono); font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); font-weight: 500; background: var(--box); }
+tr:last-child td { border-bottom: 0; }
+td.id { font-family: var(--mono); white-space: nowrap; }
+
+/* split bar for contamination */
+.split { display: flex; height: 34px; border-radius: 6px; overflow: hidden; gap: 2px; font-size: 12px; }
+.split div { display: flex; align-items: center; padding: 0 10px; white-space: nowrap; overflow: hidden; }
+.stale { background: var(--bad-soft); color: var(--bad); }
+.fresh { background: var(--ok-soft); color: var(--ok); }
+.facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+.fact { background: var(--box); border-radius: 8px; padding: 12px 14px; font-size: 13px; }
+.fact b { display: block; font-family: var(--mono); font-size: 18px; font-weight: 500; margin-bottom: 2px; font-variant-numeric: tabular-nums; }
+ol.next { margin: 0; padding-left: 20px; display: grid; gap: 8px; max-width: 72ch; }
+</style>
+</head>
+<body>
+
+<main>
+  <header style="display:grid;gap:12px">
+    <div class="eyebrow">Test report · run 11fa90 · 27 Nov 2026</div>
+    <h1>Persona simulation: 20 users, 3 matching waves</h1>
+    <p class="lede">I ran <code>scripts/simulate_personas.py</code> once over the live HTTP API, then checked the orders, matches and payments in the database and read the matching engine code. No automated unit tests were written or run.</p>
+    <div class="meta">
+      <span><b>20</b> personas</span><span><b>20</b> orders</span><span><b>15</b> matches</span><span><b>33</b> local payments</span><span><b>15/15</b> on Stellar testnet</span>
+    </div>
+  </header>
+
+  <section>
+    <div class="score">
+      <h2>Scorecard: 20 checks</h2>
+      <div class="scorebar" role="img" aria-label="11 passed, 7 failed, 2 not tested">
+        <span style="flex:11;background:var(--ok)"></span>
+        <span style="flex:7;background:var(--bad)"></span>
+        <span style="flex:2;background:var(--warn)"></span>
+      </div>
+      <div class="legend num">
+        <span><i style="background:var(--ok)"></i>11 passed</span>
+        <span><i style="background:var(--bad)"></i>7 failed</span>
+        <span><i style="background:var(--warn)"></i>2 not tested</span>
+      </div>
+      <p style="font-size:14px">Simple two-way matching works. Three-way (triangular) matching is broken and sends money across borders. Rounding leaves tiny amounts behind. The test setup also mixed this run with an earlier one.</p>
+    </div>
+  </section>
+
+  <section>
+    <div class="eyebrow">How the test ran</div>
+    <h2>Four steps over the real API</h2>
+    <figure>
+      <div class="svgwrap">
+        <svg viewBox="0 0 900 120" width="100%" style="min-width:640px" role="img" aria-label="Test flow: register and fund, submit three waves, run matching after each wave, check database">
+          <defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--muted)"/></marker></defs>
+          <g style="fill:var(--box);stroke:var(--line)">
+            <rect x="4" y="20" width="190" height="80" rx="8"/><rect x="236" y="20" width="190" height="80" rx="8"/>
+            <rect x="468" y="20" width="190" height="80" rx="8"/><rect x="700" y="20" width="196" height="80" rx="8"/>
+          </g>
+          <g style="stroke:var(--muted);stroke-width:1.5" marker-end="url(#ah)">
+            <line x1="196" y1="60" x2="232" y2="60"/><line x1="428" y1="60" x2="464" y2="60"/><line x1="660" y1="60" x2="696" y2="60"/>
+          </g>
+          <g style="fill:var(--ink)" font-size="14" font-weight="600">
+            <text x="20" y="50">1. Register + fund</text><text x="252" y="50">2. Submit orders</text>
+            <text x="484" y="50">3. Match each wave</text><text x="716" y="50">4. Check results</text>
+          </g>
+          <g style="fill:var(--muted)" font-size="12">
+            <text x="20" y="72">20 users, 5,000 demo</text><text x="20" y="88">USDC each</text>
+            <text x="252" y="72">Waves of 7, 8 and 5</text><text x="252" y="88">orders, 9 currencies</text>
+            <text x="484" y="72">POST /demo/match-now</text><text x="484" y="88">after every wave</text>
+            <text x="716" y="72">Pool, payments, ledger,</text><text x="716" y="88">DB queries, code reading</text>
+          </g>
+        </svg>
+      </div>
+    </figure>
+  </section>
+
+  <section>
+    <div class="eyebrow">Outcome per persona</div>
+    <h2>13 fully matched, 4 partly matched, 3 waiting</h2>
+    <figure>
+      <div class="bars" id="bars"></div>
+      <div class="legend" style="font-size:12px">
+        <span><i style="background:var(--ok)"></i>Matched correctly</span>
+        <span><i style="background:var(--bad)"></i>Matched through the broken triangle</span>
+        <span><i style="background:var(--warn)"></i>Matched, but status still says partly matched</span>
+      </div>
+      <figcaption>Share of each order's value that was matched. Mesfin (USD→ETB) had nobody sending the other way, which is expected.</figcaption>
+    </figure>
+  </section>
+
+  <section>
+    <div class="eyebrow">Finding 1 · P0 · engine bug</div>
+    <h2>Triangular matches send money across borders</h2>
+    <p>A three-way match should let three people each pay someone in their own country. This is the real match from the run: Amina (Somaliland, SOS→EUR), Klaus (Germany, EUR→USD) and Abdi (US, USD→SOS), $169.20 each.</p>
+    <div class="twin">
+      <figure>
+        <h3 style="color:var(--ok)">What should happen</h3>
+        <div class="svgwrap">
+          <svg viewBox="0 0 480 350" width="100%" role="img" aria-label="Correct triangle: every payment stays inside one country">
+            <defs><marker id="ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--ok)"/></marker></defs>
+            <g style="fill:var(--box);stroke:var(--line)"><rect x="16" y="20" width="200" height="104" rx="8"/><rect x="264" y="20" width="200" height="104" rx="8"/><rect x="140" y="210" width="200" height="104" rx="8"/></g>
+            <g class="eyebrow" style="fill:var(--muted)" font-size="11" letter-spacing="1"><text x="28" y="40">UNITED STATES</text><text x="276" y="40">GERMANY</text><text x="152" y="230">SOMALILAND</text></g>
+            <g style="fill:var(--ink)" font-size="13" font-weight="600"><text x="28" y="66">Abdi</text><text x="204" y="66" text-anchor="end">Sam Carter</text><text x="276" y="66">Klaus</text><text x="452" y="66" text-anchor="end">Lars Becker</text><text x="152" y="256">Amina</text><text x="328" y="256" text-anchor="end">Hodan</text></g>
+            <g style="fill:var(--muted)" font-size="11"><text x="28" y="82">pays USD</text><text x="204" y="82" text-anchor="end">gets USD</text><text x="276" y="82">pays EUR</text><text x="452" y="82" text-anchor="end">gets EUR</text><text x="152" y="272">pays SOS</text><text x="328" y="272" text-anchor="end">gets SOS</text></g>
+            <g style="stroke:var(--ok);stroke-width:2.5;fill:none" marker-end="url(#ok)"><line x1="40" y1="104" x2="190" y2="104"/><line x1="288" y1="104" x2="438" y2="104"/><line x1="164" y1="294" x2="314" y2="294"/></g>
+            <text x="240" y="170" text-anchor="middle" font-size="12" style="fill:var(--ok)">3 domestic payments</text>
+          </svg>
+        </div>
+      </figure>
+      <figure>
+        <h3 style="color:var(--bad)">What the engine did</h3>
+        <div class="svgwrap">
+          <svg viewBox="0 0 480 350" width="100%" role="img" aria-label="Actual: two of three payments cross a border">
+            <defs>
+              <marker id="okb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--ok)"/></marker>
+              <marker id="bad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--bad)"/></marker>
+            </defs>
+            <g style="fill:var(--box);stroke:var(--line)"><rect x="16" y="20" width="200" height="104" rx="8"/><rect x="264" y="20" width="200" height="104" rx="8"/><rect x="140" y="210" width="200" height="104" rx="8"/></g>
+            <g style="fill:var(--muted)" font-size="11" letter-spacing="1"><text x="28" y="40">UNITED STATES</text><text x="276" y="40">GERMANY</text><text x="152" y="230">SOMALILAND</text></g>
+            <g style="fill:var(--ink)" font-size="13" font-weight="600"><text x="28" y="66">Abdi</text><text x="204" y="66" text-anchor="end">Sam Carter</text><text x="276" y="66">Klaus</text><text x="452" y="66" text-anchor="end">Lars Becker</text><text x="152" y="256">Amina</text><text x="328" y="256" text-anchor="end">Hodan</text></g>
+            <g style="fill:var(--muted)" font-size="11"><text x="28" y="82">pays USD</text><text x="204" y="82" text-anchor="end">gets SOS ✗</text><text x="276" y="82">pays EUR</text><text x="452" y="82" text-anchor="end">gets EUR</text><text x="152" y="272">pays SOS</text><text x="328" y="272" text-anchor="end">gets USD ✗</text></g>
+            <line x1="288" y1="104" x2="438" y2="104" style="stroke:var(--ok);stroke-width:2.5" marker-end="url(#okb)"/>
+            <path d="M190,212 L190,128" style="stroke:var(--bad);stroke-width:2.5;fill:none;stroke-dasharray:6 4" marker-end="url(#bad)"/>
+            <path d="M50,124 C30,370 310,372 306,318" style="stroke:var(--bad);stroke-width:2.5;fill:none;stroke-dasharray:6 4" marker-end="url(#bad)"/>
+            <g font-size="11" style="fill:var(--bad)"><text x="196" y="172">96,682.54 SOS</text><text x="54" y="160">169.20 USD</text></g>
+          </svg>
+        </div>
+      </figure>
+    </div>
+    <div class="facts">
+      <div class="fact"><b>Wrong recipients</b>Leg 1 pays the second order's recipient instead of the third's. Leg 3 pays the sender's own recipient.</div>
+      <div class="fact"><b>Mixed currencies</b>The matched amount is the smallest raw number across SOS, EUR and USD, then the same number is subtracted from all three orders.</div>
+      <div class="fact"><b>419.2 SOS ≈ $0.73</b>Taken off Amina's older order, while about $420 moved on the other legs.</div>
+    </div>
+    <p class="mono" style="font-size:12px;color:var(--muted)">app/services/matching_engine.py · find_triangular_match (~line 268) and execute_match (~lines 418–495)</p>
+  </section>
+
+  <section>
+    <div class="eyebrow">Finding 2 · test setup</div>
+    <h2>This run matched against an earlier run's orders</h2>
+    <p>A server started at 22:59 already held port 8000, so my fresh server failed to start and the script used the old one. Its database still had open orders from a run earlier that day. Both runs use the same recipient names, so the ledger looked normal.</p>
+    <figure>
+      <h3>Where Raj's 46,260.21 INR went</h3>
+      <div class="split num">
+        <div class="stale" style="flex:250">Meera Nair · 23,130.11 INR · earlier run</div>
+        <div class="stale" style="flex:150">Kavya Rao · 13,878.06 · earlier run</div>
+        <div class="fresh" style="flex:100">Priya · 9,252.04</div>
+      </div>
+      <figcaption>Only $100 of Raj's $500 went to a recipient from this run (Ali's mother, Priya). That is why Ali matched only $100 against Raj in wave 1, and why Priyanka and Deepak, in wave 3, look short.</figcaption>
+    </figure>
+  </section>
+
+  <section>
+    <div class="eyebrow">Finding 3 · P1 · rounding</div>
+    <h2>Floating-point leftovers keep orders open</h2>
+    <div class="facts">
+      <div class="fact"><b>2.9 × 10⁻¹³ INR</b>Left on Vikram's order after a full match, so its status stays “partially matched” and it stays in the pool.</div>
+      <div class="fact"><b>13 dust payments</b>Across both runs: 0.01–0.03 USD, 0.93 INR, 0.64 PHP, 0.01 GBP. Each one also writes a match and a Stellar transaction.</div>
+      <div class="fact"><b>Possible endless loop</b>If a leftover rounds to 0.00, the loop in <code>find_partial_matches</code> stops making progress. Seen in the code; not triggered in this run.</div>
+    </div>
+  </section>
+
+  <section>
+    <div class="eyebrow">All checks</div>
+    <h2>Test cases</h2>
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th>ID</th><th>Test</th><th>What happened</th><th>Result</th></tr></thead>
+        <tbody id="cases"></tbody>
+      </table>
+    </div>
+    <p style="font-size:13px;color:var(--muted)">The full table with expected and actual values, the per-persona ledger and the defect list is in <code>test_reports/2026-11-27_persona_simulation.md</code>.</p>
+  </section>
+
+  <section>
+    <div class="eyebrow">Proposed next steps</div>
+    <h2>Fix order</h2>
+    <ol class="next">
+      <li><b>Isolate the simulation.</b> Reset the database at the start, or tag recipient names with the run id. Count a match if any of its orders belongs to the run.</li>
+      <li><b>Fix triangular matching (P0).</b> Compare legs in USD as direct matching does, and route A → C's recipient, B → A's recipient, C → B's recipient. Write a failing test first.</li>
+      <li><b>Remove rounding leftovers (P1).</b> Use <code>Decimal</code> or close any order with less than 0.01 left, and stop the partial-match loop when it makes no progress.</li>
+      <li><b>Re-run the simulation</b> on a fresh database, and add liquidity so the pool-fill path gets tested.</li>
+    </ol>
+  </section>
+</main>
+
+<script>
+const personas = [
+  ["Ali Khan","USD→INR",100,"ok"],["Raj Patel","INR→USD",100,"ok"],["Maria Lopez","USD→MXN",100,"ok"],
+  ["Carlos Ruiz","MXN→USD",100,"ok"],["Jose Santos","USD→PHP",100,"ok"],["Liza Reyes","PHP→USD",100,"ok"],
+  ["Tunde Bakare","GBP→NGN",100,"ok"],["Chidi Okafor","NGN→GBP",57.5,"ok"],["Sneha Iyer","USD→INR",100,"ok"],
+  ["Vikram Singh","INR→USD",100,"warn"],["Rosa Hernandez","USD→MXN",100,"ok"],["Ana Gutierrez","MXN→USD",100,"ok"],
+  ["Abdi Hassan","USD→SOS",67.7,"bad"],["Amina Warsame","SOS→EUR",0,"ok"],["Klaus Meyer","EUR→USD",100,"bad"],
+  ["Deepak Rao","USD→INR",45,"ok"],["Priyanka Nair","USD→INR",0,"ok"],["Kaveri Tech Ltd","INR→USD",100,"ok"],
+  ["Mesfin Tadesse","USD→ETB",0,"ok"],["Anil Mehta","INR→USD",100,"ok"]
+];
+const colors = { ok: "var(--ok)", bad: "var(--bad)", warn: "var(--warn)" };
+document.getElementById("bars").innerHTML = personas.map(([n, p, v, k]) =>
+  `<div class="bar-row"><span class="who">${n}${k === "bad" ? ' <span class="flag">!</span>' : ""}</span><span class="pair">${p}</span>` +
+  `<span class="track"><span class="fill" style="display:block;width:${v}%;background:${colors[k]}"></span></span><span class="pct">${v}%</span></div>`
+).join("");
+
+const cases = [
+  ["TC-01","Register 20 personas","20 users created","pass"],
+  ["TC-02","Fund wallets with the faucet","20/20 credited 5,000, no Decimal error","pass"],
+  ["TC-03","Load live FX rates","All 8 rates loaded","pass"],
+  ["TC-04","Submit 20 orders in 3 waves","20 accepted","pass"],
+  ["TC-05","Pool view after each wave","Correct for this run; hides other runs' orders","pass"],
+  ["TC-06","Direct match, equal value (Maria and Carlos)","300 USD → Diego (ACH), 5,908.88 MXN → Elena (SPEI)","pass"],
+  ["TC-07","Direct match, unequal value (Tunde and Chidi)","Tunde full, Chidi 295,060.28 NGN still open","pass"],
+  ["TC-08","Direct match (Jose and Liza)","Correct totals, split into dust legs","pass"],
+  ["TC-09","Partial fill from many senders (Ali)","Priya received exactly 46,260.21 INR","pass"],
+  ["TC-10","Run isolation","Raj paid the earlier run's recipients","fail"],
+  ["TC-11","Triangular amount in a common currency","Raw SOS, EUR and USD compared","fail"],
+  ["TC-12","Triangular routing stays domestic","SOS paid to the US, USD paid to Somaliland","fail"],
+  ["TC-13","Filled order becomes fully matched","Vikram stuck at 2.9e-13 INR","fail"],
+  ["TC-14","No dust payments","13 payments of 0.01–0.93","fail"],
+  ["TC-15","Matches recorded on Stellar","15/15","pass"],
+  ["TC-16","No counterparty stays pending (Mesfin)","Pending, nothing paid","pass"],
+  ["TC-17","Liquidity pool fill","Pool empty, path not exercised","nt"],
+  ["TC-18","Summary counts all of this run's matches","Only counts matches where the run's order is leg 1","fail"],
+  ["TC-19","Partial-match loop always ends","Possible endless loop, seen in code only","nt"],
+  ["TC-20","Fresh server and empty database","Old server and old data used","fail"]
+];
+const label = { pass: "Pass", fail: "Fail", nt: "Not tested" };
+document.getElementById("cases").innerHTML = cases.map(([id, t, a, r]) =>
+  `<tr><td class="id">${id}</td><td>${t}</td><td>${a}</td><td><span class="pill ${r}">${label[r]}</span></td></tr>`
+).join("");
+</script>
+</body>
+</html>

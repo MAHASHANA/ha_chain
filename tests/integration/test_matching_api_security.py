@@ -22,6 +22,7 @@ from sqlalchemy.pool import StaticPool
 import app.main  # noqa: F401 -- registers the sqlite3 UUID adapter
 import app.models  # noqa: F401 -- populate platform metadata
 from app.api.v1 import matching as matching_api
+from app.config import get_settings
 from app.core.security import create_access_token
 from app.database import Base as MatchingBase
 from app.db.base import Base as MainBase
@@ -404,6 +405,21 @@ class TestComplianceGate:
 # Demo flows keep working
 # ---------------------------------------------------------------------------
 
+DEMO_ADMIN = {"X-Demo-Admin-Token": "test-demo-admin-token"}
+
+
+@pytest.fixture
+def demo_mode(monkeypatch):
+    """Turn the demo router on (it is off by default) with a known admin token."""
+    settings = get_settings()
+    monkeypatch.setattr(settings, "DEMO_MODE", True)
+    monkeypatch.setattr(settings, "APP_ENV", "development")
+    monkeypatch.setattr(settings, "DEMO_ADMIN_TOKEN", DEMO_ADMIN["X-Demo-Admin-Token"])
+    monkeypatch.setattr(settings, "DEMO_FAUCET_MAX", 10_000.0)
+    return settings
+
+
+@pytest.mark.usefixtures("demo_mode")
 class TestDemoFlows:
 
     @pytest.mark.asyncio
@@ -453,3 +469,124 @@ class TestDemoFlows:
         data = resp.json()
         assert data["matching"]["stats"]["direct_matches"] >= 1
 
+
+
+# ---------------------------------------------------------------------------
+# Demo router lockdown (SEC-05 / SEC-06)
+# ---------------------------------------------------------------------------
+
+ADMIN_VIEWS = [
+    ("GET", "/api/v1/demo/orders"),
+    ("GET", "/api/v1/demo/matches"),
+    ("GET", "/api/v1/demo/payments"),
+    ("POST", "/api/v1/demo/match-now"),
+]
+
+
+class TestDemoRouterLockdown:
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", [
+        "/api/v1/demo/stats", "/api/v1/demo/fx-rates", "/api/v1/demo/orders",
+    ])
+    async def test_demo_router_off_by_default(self, client, monkeypatch, path):
+        monkeypatch.setattr(get_settings(), "DEMO_MODE", False)
+        resp = await client.get(path, headers=DEMO_ADMIN)
+        assert resp.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_demo_mode_ignored_in_production(self, client, make_user, demo_mode, monkeypatch):
+        monkeypatch.setattr(demo_mode, "APP_ENV", "production")
+        _, headers = await make_user(verified=False)
+        assert (await client.post("/api/v1/demo/kyc-verify", headers=headers)).status_code == 404
+        assert (await client.post("/api/v1/demo/faucet", headers=headers)).status_code == 404
+        assert (await client.post("/api/v1/demo/scenario")).status_code == 404
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method,path", ADMIN_VIEWS)
+    async def test_admin_views_need_admin_token(self, client, make_user, demo_mode, method, path):
+        _, user_headers = await make_user()
+        for headers in ({}, user_headers, {"X-Demo-Admin-Token": "wrong"}):
+            resp = await client.request(method, path, headers=headers)
+            assert resp.status_code == 403, (headers, resp.text)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method,path", ADMIN_VIEWS)
+    async def test_admin_views_refused_when_no_token_configured(
+        self, client, demo_mode, monkeypatch, method, path,
+    ):
+        monkeypatch.setattr(demo_mode, "DEMO_ADMIN_TOKEN", "")
+        resp = await client.request(method, path, headers={"X-Demo-Admin-Token": ""})
+        assert resp.status_code == 403
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method,path", ADMIN_VIEWS)
+    async def test_admin_views_work_with_token(self, client, demo_mode, monkeypatch, method, path):
+        from app.services import stellar_service
+
+        async def _no_chain(*_a, **_k):
+            return None
+
+        monkeypatch.setattr(stellar_service, "record_match_on_chain", _no_chain)
+        resp = await client.request(method, path, headers=DEMO_ADMIN)
+        assert resp.status_code == 200, resp.text
+
+    @pytest.mark.asyncio
+    async def test_faucet_requires_auth(self, client, demo_mode):
+        resp = await client.post("/api/v1/demo/faucet", params={"amount": 100})
+        assert resp.status_code in (401, 403)
+
+    @pytest.mark.asyncio
+    async def test_faucet_ignores_user_id_and_credits_caller(self, client, make_user, demo_mode):
+        victim_id, _ = await make_user()
+        caller_id, headers = await make_user()
+        resp = await client.post(
+            "/api/v1/demo/faucet",
+            params={"user_id": victim_id, "amount": 100},
+            headers=headers,
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["user_id"] == caller_id
+        assert resp.json()["new_balance"] == 100
+
+    @pytest.mark.asyncio
+    async def test_faucet_caps_wallet_balance_across_calls(self, client, make_user, demo_mode):
+        _, headers = await make_user()
+        ok = await client.post("/api/v1/demo/faucet", params={"amount": 10_000}, headers=headers)
+        assert ok.status_code == 200, ok.text
+        again = await client.post("/api/v1/demo/faucet", params={"amount": 1}, headers=headers)
+        assert again.status_code == 422
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("amount", [0, -50])
+    async def test_faucet_rejects_non_positive_amount(self, client, make_user, demo_mode, amount):
+        _, headers = await make_user()
+        resp = await client.post("/api/v1/demo/faucet", params={"amount": amount}, headers=headers)
+        assert resp.status_code == 422
+
+
+class TestJwtSecretGuard:
+
+    @pytest.mark.parametrize("env", ["production", "demo", "staging"])
+    @pytest.mark.parametrize("secret", [
+        "change-me-to-a-random-secret-in-production",
+        "ha-chain-demo-secret-2026",
+        "too-short",
+    ])
+    def test_published_or_short_secret_refused_outside_dev(self, env, secret):
+        from app.config import Settings
+
+        with pytest.raises(ValueError, match="JWT_SECRET"):
+            Settings(APP_ENV=env, JWT_SECRET=secret, _env_file=None)
+
+    @pytest.mark.parametrize("env", ["development", "test"])
+    def test_default_secret_allowed_locally(self, env):
+        from app.config import Settings
+
+        Settings(APP_ENV=env, JWT_SECRET="change-me-to-a-random-secret-in-production", _env_file=None)
+
+    def test_random_secret_accepted_in_production(self):
+        from app.config import Settings
+
+        s = Settings(APP_ENV="production", JWT_SECRET="x" * 48, DEMO_MODE=True, _env_file=None)
+        assert s.demo_enabled is False

@@ -7,10 +7,15 @@ Flow:
   3. Print every local payment (the "money sent" legs) and a per-persona
      ledger showing that each recipient was paid domestically.
 
-Run the server first:
-    venv/bin/uvicorn app.main:app --port 8000
+Run the server first, in demo mode with an admin token (the script reads the
+all-users demo views and triggers matching, which need it):
+    DEMO_MODE=true DEMO_ADMIN_TOKEN=local-sim venv/bin/uvicorn app.main:app --port 8000
 Then:
-    venv/bin/python scripts/simulate_personas.py [--base http://127.0.0.1:8000] [--delay 3]
+    DEMO_ADMIN_TOKEN=local-sim venv/bin/python scripts/simulate_personas.py \
+        [--base http://127.0.0.1:8000] [--delay 3]
+
+Each persona registers, auto-approves demo KYC and funds their own wallet with
+their own JWT, then places orders with it, exactly like the web UI.
 
 Open http://127.0.0.1:8000 while it runs to watch the pool in the web UI.
 Everything here is simulated: demo balances, mock local rails, Stellar testnet.
@@ -19,6 +24,7 @@ Everything here is simulated: demo balances, mock local rails, Stellar testnet.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
 import uuid
@@ -71,10 +77,15 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", default="http://127.0.0.1:8000")
     ap.add_argument("--delay", type=float, default=3.0, help="seconds to pause between steps")
+    ap.add_argument("--admin-token", default=os.environ.get("DEMO_ADMIN_TOKEN", ""),
+                    help="server's DEMO_ADMIN_TOKEN (default: $DEMO_ADMIN_TOKEN)")
     args = ap.parse_args()
+    if not args.admin_token:
+        print("Set DEMO_ADMIN_TOKEN (or --admin-token) to the server's demo admin token.")
+        return 1
 
     api = args.base.rstrip("/") + "/api/v1"
-    client = httpx.Client(timeout=300)
+    client = httpx.Client(timeout=300, headers={"X-Demo-Admin-Token": args.admin_token})
     run_tag = uuid.uuid4().hex[:6]
 
     try:
@@ -100,8 +111,16 @@ def main() -> int:
             print(f"  ! register failed for {name}: {r.status_code} {r.text[:200]}")
             return 1
         uid = str(r.json()["id"])
-        client.post(f"{api}/demo/faucet", params={"user_id": uid, "amount": 5000, "currency": "USDC"})
-        users[name] = {"id": uid, "country": country}
+        auth = {"Authorization": f"Bearer {r.json()['access_token']}"}
+        for step, resp in (
+            ("kyc", client.post(f"{api}/demo/kyc-verify", headers=auth)),
+            ("faucet", client.post(f"{api}/demo/faucet", headers=auth,
+                                   params={"amount": 5000, "currency": "USDC"})),
+        ):
+            if resp.status_code >= 400:
+                print(f"  ! {step} failed for {name}: {resp.status_code} {resp.text[:200]}")
+                return 1
+        users[name] = {"id": uid, "country": country, "auth": auth}
         print(f"  + {name:<17} {country}  id={uid[:8]}  wallet funded 5,000 USDC (demo)")
 
     # Live FX: personas think in USD value, pay in their own currency
@@ -112,6 +131,7 @@ def main() -> int:
 
     order_ids: dict[str, str] = {}
     name_by_order: dict[str, str] = {}
+    auth_by_order: dict[str, dict] = {}
 
     # ---------------------------------------------------------------- 2. waves
     for wave in (1, 2, 3):
@@ -125,7 +145,7 @@ def main() -> int:
             rail = provider or method
             r = client.post(
                 f"{api}/matching/orders",
-                params={"user_id": users[name]["id"]},
+                headers=users[name]["auth"],
                 json={
                     "source_currency": src,
                     "target_currency": tgt,
@@ -141,6 +161,7 @@ def main() -> int:
             order_ids[name] = oid
             sent_amount[name] = amount
             name_by_order[oid] = name
+            auth_by_order[oid] = users[name]["auth"]
             print(f"  -> {name:<17} {amount:>11,.2f} {src} -> {tgt:<3} for {rname:<16} via {rail:<8} | {story}")
 
         time.sleep(args.delay)
@@ -159,7 +180,8 @@ def main() -> int:
     mine = [p for p in payments if p["order_id"] in name_by_order]
     mine.sort(key=lambda p: p["executed_at"] or "")
     print(f"  {'paid by':<17} {'amount':>14}      {'to recipient':<17} {'rail':<9} {'tx ref':<22} status")
-    order_detail = {oid: client.get(f"{api}/matching/orders/{oid}").json() for oid in name_by_order}
+    order_detail = {oid: client.get(f"{api}/matching/orders/{oid}", headers=auth_by_order[oid]).json()
+                    for oid in name_by_order}
     for p in mine:
         payer = name_by_order[p["order_id"]]
         to = recipient_for_payment(client, api, p, name_by_order)

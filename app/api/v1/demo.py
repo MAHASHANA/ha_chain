@@ -1,10 +1,22 @@
-"""Demo endpoints for testing: faucet, matching trigger, reset."""
+"""Demo endpoints for testing: faucet, matching trigger, reset.
+
+Access rules:
+
+* The whole router answers 404 unless ``DEMO_MODE=true`` and
+  ``APP_ENV != production`` (see :func:`require_demo_mode`).
+* Endpoints that act on the caller (faucet, KYC auto-approve) need the
+  caller's JWT and only ever touch the caller's own account.
+* Endpoints that expose every user's data or drive the engine (all orders,
+  matches, payments, manual matching) also need the ``X-Demo-Admin-Token``
+  header to match ``DEMO_ADMIN_TOKEN`` (see :func:`require_demo_admin`).
+"""
 
 from __future__ import annotations
 
+import hmac
 import uuid as _uuid
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,24 +25,44 @@ from app.dependencies import get_current_user_id, get_db
 from app.models.matching import MatchOrder, Match, LocalPayment
 from app.services.matching_engine import MatchingEngine
 
-demo_router = APIRouter(prefix="/api/v1/demo", tags=["demo"])
+async def require_demo_mode() -> None:
+    """Hide every demo endpoint unless demo mode is explicitly on."""
+    if not get_settings().demo_enabled:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
 
 
-@demo_router.post("/faucet", summary="Give demo balance to a user wallet")
+async def require_demo_admin(
+    x_demo_admin_token: str | None = Header(default=None),
+) -> None:
+    """Guard the demo admin views with a shared secret."""
+    expected = get_settings().DEMO_ADMIN_TOKEN
+    if not expected or not x_demo_admin_token or not hmac.compare_digest(
+        x_demo_admin_token.encode(), expected.encode()
+    ):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Demo admin token required")
+
+
+demo_router = APIRouter(
+    prefix="/api/v1/demo",
+    tags=["demo"],
+    dependencies=[Depends(require_demo_mode)],
+)
+
+
+@demo_router.post("/faucet", summary="Give demo balance to the caller's wallet")
 async def faucet(
-    user_id: str,
-    amount: float = 1000.0,
+    amount: float = Query(1000.0, gt=0),
     currency: str = "USDC",
+    user_id: _uuid.UUID = Depends(get_current_user_id),
     db: AsyncSession = Depends(get_db),
 ):
-    """Credit demo funds to a user's wallet. For testing only."""
+    """Credit demo funds to the caller's own wallet. For testing only."""
     from app.models.user import User, UserWallet
 
-    # Find user
-    result = await db.execute(select(User).where(User.id == user_id))
-    user = result.scalar_one_or_none()
+    user = await db.get(User, user_id)
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
+    user_id = str(user_id)
 
     # Find or create wallet
     wallet_q = await db.execute(
@@ -51,7 +83,15 @@ async def faucet(
         await db.flush()
 
     from decimal import Decimal
-    wallet.balance = Decimal(str(wallet.balance or 0)) + Decimal(str(amount))
+    new_balance = Decimal(str(wallet.balance or 0)) + Decimal(str(amount))
+    cap = Decimal(str(get_settings().DEMO_FAUCET_MAX))
+    if new_balance > cap:
+        # Cap the wallet, not the call, so repeated requests can't mint more.
+        raise HTTPException(
+            status_code=422,
+            detail=f"demo faucet caps each wallet at {cap:,.2f} {wallet.currency}",
+        )
+    wallet.balance = new_balance
     await db.flush()
 
     return {
@@ -69,12 +109,9 @@ async def demo_kyc_verify(
 ):
     """Stand-in for a real KYC provider so the web demo can place orders.
 
-    Requires the caller's JWT and only ever verifies the caller. Disabled
-    when ``APP_ENV=production``.
+    Requires the caller's JWT and only ever verifies the caller. Only
+    reachable in demo mode (see :func:`require_demo_mode`).
     """
-    if get_settings().APP_ENV.lower() == "production":
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
-
     from app.models.user import User
     from app.services.kyc_service import KYCService
 
@@ -88,7 +125,11 @@ async def demo_kyc_verify(
     return {"user_id": str(user_id), "kyc_level": user.kyc_level, "is_verified": user.is_verified}
 
 
-@demo_router.post("/match-now", summary="Trigger matching cycle manually")
+@demo_router.post(
+    "/match-now",
+    summary="Trigger matching cycle manually",
+    dependencies=[Depends(require_demo_admin)],
+)
 async def trigger_matching(db: AsyncSession = Depends(get_db)):
     """Run one full matching cycle immediately. Returns match stats."""
     engine = MatchingEngine(db)
@@ -96,7 +137,11 @@ async def trigger_matching(db: AsyncSession = Depends(get_db)):
     return stats
 
 
-@demo_router.get("/orders", summary="List all orders in the system (admin view)")
+@demo_router.get(
+    "/orders",
+    summary="List all orders in the system (admin view)",
+    dependencies=[Depends(require_demo_admin)],
+)
 async def list_all_orders(
     limit: int = 50,
     db: AsyncSession = Depends(get_db),
@@ -125,7 +170,11 @@ async def list_all_orders(
     ]
 
 
-@demo_router.get("/matches", summary="List all matches in the system")
+@demo_router.get(
+    "/matches",
+    summary="List all matches in the system",
+    dependencies=[Depends(require_demo_admin)],
+)
 async def list_all_matches(
     limit: int = 50,
     db: AsyncSession = Depends(get_db),
@@ -156,7 +205,11 @@ async def list_all_matches(
     ]
 
 
-@demo_router.get("/payments", summary="List all local payments")
+@demo_router.get(
+    "/payments",
+    summary="List all local payments",
+    dependencies=[Depends(require_demo_admin)],
+)
 async def list_all_payments(
     limit: int = 50,
     db: AsyncSession = Depends(get_db),

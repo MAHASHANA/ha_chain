@@ -3,7 +3,7 @@
 from functools import lru_cache
 from typing import List
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -43,6 +43,16 @@ class Settings(BaseSettings):
     APP_NAME: str = "HaChain"
     APP_ENV: str = "development"
     APP_DEBUG: bool = True
+
+    # --- Demo endpoints (/api/v1/demo/*) --------------------------------------
+    # Off by default: the demo router answers 404 unless DEMO_MODE is true, and
+    # it can never be enabled when APP_ENV=production.
+    DEMO_MODE: bool = False
+    # Shared secret for the demo "admin view" endpoints (all orders/matches/
+    # payments, manual matching). Sent as the X-Demo-Admin-Token header.
+    # Empty means those endpoints are always refused.
+    DEMO_ADMIN_TOKEN: str = ""
+    DEMO_FAUCET_MAX: float = 10_000.0
     CORS_ORIGINS: List[str] = Field(default=["http://localhost:3000"])
 
     # --- Transfer limits ----------------------------------------------------
@@ -58,6 +68,33 @@ class Settings(BaseSettings):
     STRUCTURING_WINDOW_HOURS: int = 48
     STRUCTURING_AMOUNT_THRESHOLD: float = 3000.0
     STRUCTURING_COUNT_THRESHOLD: int = 3
+
+    @property
+    def demo_enabled(self) -> bool:
+        return self.DEMO_MODE and self.APP_ENV.lower() != "production"
+
+    @model_validator(mode="after")
+    def _refuse_known_jwt_secret_outside_dev(self) -> "Settings":
+        """A JWT secret that appears in the repo lets anyone forge tokens
+        (any user, any role). Only allow it for local development and tests."""
+        if (
+            self.APP_ENV.lower() not in _LOCAL_ENVS
+            and (self.JWT_SECRET in _KNOWN_JWT_SECRETS or len(self.JWT_SECRET) < 32)
+        ):
+            raise ValueError(
+                f"JWT_SECRET is a published or short value; set a random secret "
+                f"of at least 32 characters when APP_ENV={self.APP_ENV!r}"
+            )
+        return self
+
+
+_LOCAL_ENVS = {"development", "test"}
+
+# Secrets that have been committed to the repository at some point.
+_KNOWN_JWT_SECRETS = {
+    "change-me-to-a-random-secret-in-production",
+    "ha-chain-demo-secret-2026",
+}
 
 
 @lru_cache(maxsize=1)

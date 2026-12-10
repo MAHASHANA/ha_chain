@@ -20,3 +20,6 @@ node_modules/
 /mobile/android/app/build/
 contracts/out/
 contracts/cache/
+
+# Private notes (not for the repo)
+docs/23_LAWYER_CONSULTATION_GUIDE.md

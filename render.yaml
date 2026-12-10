@@ -7,8 +7,22 @@ services:
     envVars:
       - key: DATABASE_URL
         value: sqlite+aiosqlite:///./ha_chain_dev.db
+      # Never commit this value: the repo is public, and anyone holding it can
+      # forge a token for any user or role. Render generates a random one.
       - key: JWT_SECRET
-        value: ha-chain-demo-secret-2026
+        generateValue: true
+      # Public testnet demo. APP_ENV=production would disable the demo router
+      # entirely; DEMO_MODE turns on the web demo's KYC auto-approve and faucet.
+      - key: APP_ENV
+        value: demo
+      - key: APP_DEBUG
+        value: "false"
+      - key: DEMO_MODE
+        value: "true"
+      # Needed (as the X-Demo-Admin-Token header) for the all-users demo views
+      # and manual matching. Read it from the Render dashboard.
+      - key: DEMO_ADMIN_TOKEN
+        generateValue: true
       - key: STELLAR_NETWORK
         value: testnet
       - key: PYTHONUNBUFFERED

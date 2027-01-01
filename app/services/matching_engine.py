@@ -25,11 +25,10 @@ from app.models.matching import (
     MatchOrder,
     Match,
     LocalPayment,
-    LiquidityPosition,
     LiquidityFill,
 )
 from app.services.local_settlement import execute_local_payment
-from app.services.liquidity_service import LiquidityService, LP_SPREAD
+from app.services.liquidity_service import LiquidityService
 from app.services import fx_rates
 
 
@@ -356,64 +355,13 @@ class MatchingEngine:
 
         Args:
             order: The order with remaining unmatched amount.
-            remaining: Override the amount to fill. Defaults to order.amount_unmatched.
+            remaining: Override the amount to fill, in the order's source
+                currency. Defaults to order.amount_unmatched.
 
         Returns:
             LiquidityFill record if successful.
         """
-        fill_amount = remaining if remaining is not None else order.amount_unmatched
-        if fill_amount <= 0:
-            return None
-
-        # Find LP position in the target currency
-        lp_result = await self.db.execute(
-            select(LiquidityPosition)
-            .where(
-                LiquidityPosition.currency == order.target_currency,
-                LiquidityPosition.is_active == True,
-                LiquidityPosition.amount >= fill_amount,
-            )
-            .order_by(LiquidityPosition.amount.desc())
-            .limit(1)
-        )
-        position = lp_result.scalar_one_or_none()
-
-        if not position:
-            return None
-
-        spread = fill_amount * LP_SPREAD
-
-        fill = LiquidityFill(
-            id=_uuid(),
-            order_id=order.id,
-            lp_position_id=position.id,
-            amount=fill_amount,
-            spread_earned=spread,
-            status="settled",
-        )
-        self.db.add(fill)
-
-        # Update LP position
-        position.amount -= fill_amount
-        position.earned_fees += spread
-        if position.amount <= 0:
-            position.is_active = False
-            position.amount = 0.0
-
-        # Update order
-        order.amount_matched += fill_amount
-        order.amount_unmatched -= fill_amount
-        now = _utcnow()
-        order.updated_at = now
-        if order.amount_unmatched <= 0:
-            order.amount_unmatched = 0.0
-            order.status = "filled"
-            order.matched_at = now
-        else:
-            order.status = "partially_matched"
-
-        await self.db.flush()
-        return fill
+        return await self.liquidity_service.draw(order, remaining)
 
     # ------------------------------------------------------------------
     # Match execution: trigger local settlements

@@ -19,6 +19,7 @@ from app.models.matching import (
     LiquidityPosition,
     PoolSnapshot,
 )
+from app.services import fx_rates
 
 
 @dataclass
@@ -152,6 +153,10 @@ class PoolManager:
             )
         )
         lp_volume = float(lp_result.scalar() or 0.0)
+
+        # Both volumes are in the target currency; compare in the source currency
+        counter_volume = await fx_rates.convert(counter_volume, target, source)
+        lp_volume = await fx_rates.convert(lp_volume, target, source)
 
         # Estimate peer match percentage
         if counter_volume >= amount:

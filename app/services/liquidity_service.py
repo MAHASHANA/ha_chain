@@ -10,12 +10,14 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Optional, List
 
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.matching import LiquidityPosition, LiquidityFill, MatchOrder
+from app.services import fx_rates
 
 
 # Spread earned by LPs on every fill (0.2%)
@@ -39,8 +41,8 @@ class WithdrawalResult:
 class FillResult:
     fill_id: str
     order_id: str
-    amount_filled: float
-    spread_earned: float
+    amount_filled: float  # paid out, in the LP's (order's target) currency
+    spread_earned: float  # same currency
     success: bool
     error: Optional[str] = None
 
@@ -147,6 +149,76 @@ class LiquidityService:
             success=True,
         )
 
+    async def draw(
+        self,
+        order: MatchOrder,
+        amount: Optional[float] = None,
+    ) -> Optional[LiquidityFill]:
+        """Fill ``amount`` of an order (default: all that is left) from one
+        LP position. Returns None if nothing can be filled.
+
+        ``amount`` is in the order's source currency. The pool pays out in the
+        target currency, so the fill, the spread and the position are all in
+        the target currency.
+        """
+        if order.status not in ("pending", "partially_matched"):
+            return None
+
+        unmatched = Decimal(str(order.amount_unmatched))
+        source_amount = unmatched if amount is None else min(Decimal(str(amount)), unmatched)
+        if source_amount <= 0:
+            return None
+
+        rate = Decimal(str(await fx_rates.get_rate(order.source_currency, order.target_currency)))
+        payout = (source_amount * rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if payout <= 0:
+            return None
+
+        # Find an LP position that can cover the whole payout
+        lp_result = await self.db.execute(
+            select(LiquidityPosition)
+            .where(
+                LiquidityPosition.currency == order.target_currency,
+                LiquidityPosition.is_active == True,
+                LiquidityPosition.amount >= float(payout),
+            )
+            .order_by(LiquidityPosition.amount.desc())
+            .limit(1)
+        )
+        position = lp_result.scalar_one_or_none()
+        if not position:
+            return None
+
+        spread = float(payout) * LP_SPREAD
+        fill = LiquidityFill(
+            id=str(uuid.uuid4()),
+            order_id=order.id,
+            lp_position_id=position.id,
+            amount=float(payout),
+            spread_earned=spread,
+            status="settled",
+        )
+        self.db.add(fill)
+
+        position.amount = float(Decimal(str(position.amount)) - payout)
+        position.earned_fees += spread
+        if position.amount <= 0:
+            position.is_active = False
+            position.amount = 0.0
+
+        now = datetime.now(timezone.utc)
+        order.amount_matched = float(Decimal(str(order.amount_matched)) + source_amount)
+        order.amount_unmatched = float(unmatched - source_amount)
+        order.updated_at = now
+        if order.amount_unmatched <= 0:
+            order.status = "filled"
+            order.matched_at = now
+        else:
+            order.status = "partially_matched"
+
+        await self.db.flush()
+        return fill
+
     async def fill_order(
         self,
         order_id: str,
@@ -154,8 +226,7 @@ class LiquidityService:
     ) -> FillResult:
         """Fill an order (or portion) from available LP liquidity.
 
-        Finds the best available LP position for the order's target
-        currency and creates a LiquidityFill record.
+        ``amount`` is in the order's source currency. See :meth:`draw`.
         """
         # Look up the order
         result = await self.db.execute(
@@ -172,76 +243,22 @@ class LiquidityService:
                 error="Order not found",
             )
 
-        fill_amount = min(amount, order.amount_unmatched)
-        if fill_amount <= 0:
+        fill = await self.draw(order, amount)
+        if fill is None:
             return FillResult(
                 fill_id="",
                 order_id=order_id,
                 amount_filled=0,
                 spread_earned=0,
                 success=False,
-                error="Nothing to fill",
+                error="Nothing to fill, or no LP position can cover it",
             )
-
-        # Find LP position with enough liquidity in the target currency
-        lp_result = await self.db.execute(
-            select(LiquidityPosition)
-            .where(
-                LiquidityPosition.currency == order.target_currency,
-                LiquidityPosition.is_active == True,
-                LiquidityPosition.amount >= fill_amount,
-            )
-            .order_by(LiquidityPosition.amount.desc())
-            .limit(1)
-        )
-        position = lp_result.scalar_one_or_none()
-
-        if not position:
-            return FillResult(
-                fill_id="",
-                order_id=order_id,
-                amount_filled=0,
-                spread_earned=0,
-                success=False,
-                error="No LP liquidity available",
-            )
-
-        spread = fill_amount * LP_SPREAD
-
-        # Create fill record
-        fill = LiquidityFill(
-            id=str(uuid.uuid4()),
-            order_id=order_id,
-            lp_position_id=position.id,
-            amount=fill_amount,
-            spread_earned=spread,
-            status="settled",
-        )
-        self.db.add(fill)
-
-        # Update LP position
-        position.amount -= fill_amount
-        position.earned_fees += spread
-        if position.amount <= 0:
-            position.is_active = False
-            position.amount = 0.0
-
-        # Update order
-        order.amount_matched += fill_amount
-        order.amount_unmatched -= fill_amount
-        if order.amount_unmatched <= 0:
-            order.amount_unmatched = 0.0
-            order.status = "filled"
-        else:
-            order.status = "partially_matched"
-
-        await self.db.flush()
 
         return FillResult(
             fill_id=fill.id,
             order_id=order_id,
-            amount_filled=fill_amount,
-            spread_earned=spread,
+            amount_filled=fill.amount,
+            spread_earned=fill.spread_earned,
             success=True,
         )
 

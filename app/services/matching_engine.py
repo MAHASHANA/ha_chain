@@ -15,7 +15,8 @@ from __future__ import annotations
 import uuid
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from typing import List, Optional, Tuple
+from decimal import Decimal, ROUND_HALF_UP
+from typing import List, Optional, Sequence, Tuple
 
 from sqlalchemy import select, and_, or_
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -24,16 +25,35 @@ from app.models.matching import (
     MatchOrder,
     Match,
     LocalPayment,
-    LiquidityPosition,
     LiquidityFill,
 )
 from app.services.local_settlement import execute_local_payment
-from app.services.liquidity_service import LiquidityService, LP_SPREAD
+from app.services.liquidity_service import LiquidityService
 from app.services import fx_rates
 
 
 # Protocol fee on every matched amount: 0.05%
 PROTOCOL_FEE = 0.0005
+
+# Smallest value worth a payment, in USD. Anything below this is "dust": it is
+# never matched, and an order whose leftover is dust is closed.
+MIN_MATCH_USD = Decimal("0.05")
+
+_CENT = Decimal("0.01")
+_OPEN_STATUSES = ("pending", "partially_matched")
+
+
+def _dec(value: float) -> Decimal:
+    """Float column/rate -> Decimal, without the binary float noise."""
+    return Decimal(str(value))
+
+
+def _to_cents(value: Decimal) -> Decimal:
+    return value.quantize(_CENT, rounding=ROUND_HALF_UP)
+
+
+def _is_open(order: MatchOrder) -> bool:
+    return order.status in _OPEN_STATUSES and order.amount_unmatched > 0
 
 
 def _utcnow() -> datetime:
@@ -100,6 +120,58 @@ class MatchingEngine:
         return order
 
     # ------------------------------------------------------------------
+    # Match sizing and order bookkeeping
+    # ------------------------------------------------------------------
+
+    async def _usd_rate(self, currency: str) -> Decimal:
+        """Units of ``currency`` per 1 USD.
+
+        Sizing uses only this direction, the same one ``execute_match`` pays
+        with. A separately quoted currency->USD rate isn't an exact inverse.
+        """
+        return _dec(await fx_rates.get_rate("USD", currency))
+
+    async def _size_match(
+        self, legs: Sequence[MatchOrder],
+    ) -> Optional[Tuple[Decimal, List[Decimal]]]:
+        """Largest USD value every leg can cover, and that value per leg in
+        the leg's own currency. None if it isn't worth a payment.
+
+        A leg never exceeds what its order has left.
+        """
+        rates = [await self._usd_rate(o.source_currency) for o in legs]
+        available = [_dec(o.amount_unmatched) for o in legs]
+
+        matched_usd = _to_cents(min(a / r for a, r in zip(available, rates)))
+        amounts = [_to_cents(matched_usd * r) for r in rates]
+        if any(amt > a for amt, a in zip(amounts, available)):
+            # Rounding to the cent went up past what an order holds
+            matched_usd -= _CENT
+            amounts = [_to_cents(matched_usd * r) for r in rates]
+
+        if matched_usd < MIN_MATCH_USD or any(amt <= 0 for amt in amounts):
+            return None
+        return matched_usd, amounts
+
+    async def _consume(self, order: MatchOrder, amount: Decimal) -> None:
+        """Take ``amount`` (source currency) from the order and update status.
+
+        A dust leftover closes the order but stays in ``amount_unmatched``,
+        because it was never paid out.
+        """
+        left = _dec(order.amount_unmatched) - amount
+        order.amount_matched = float(_dec(order.amount_matched) + amount)
+        order.amount_unmatched = float(left)
+
+        now = _utcnow()
+        order.updated_at = now
+        if left < MIN_MATCH_USD * await self._usd_rate(order.source_currency):
+            order.status = "fully_matched"
+            order.matched_at = now
+        else:
+            order.status = "partially_matched"
+
+    # ------------------------------------------------------------------
     # Direct matching: A wants X->Y, B wants Y->X
     # ------------------------------------------------------------------
 
@@ -110,8 +182,11 @@ class MatchingEngine:
         INR->USD. The matched amount is the minimum of both unmatched
         amounts.
         """
-        if order.amount_unmatched <= 0:
+        if not _is_open(order):
             return None
+
+        # Skip counterparties too small to match, or they would block the queue
+        min_counter_amount = float(MIN_MATCH_USD * await self._usd_rate(order.target_currency))
 
         # Find counterparty: opposite currency pair, pending
         result = await self.db.execute(
@@ -120,7 +195,7 @@ class MatchingEngine:
                 MatchOrder.source_currency == order.target_currency,
                 MatchOrder.target_currency == order.source_currency,
                 MatchOrder.status.in_(["pending", "partially_matched"]),
-                MatchOrder.amount_unmatched > 0,
+                MatchOrder.amount_unmatched >= min_counter_amount,
                 MatchOrder.id != order.id,
                 MatchOrder.user_id != order.user_id,
             )
@@ -132,29 +207,19 @@ class MatchingEngine:
         if not counterparty:
             return None
 
-        # Convert both amounts to USD for fair comparison
-        order_usd = await fx_rates.get_usd_value(order.amount_unmatched, order.source_currency)
-        counter_usd = await fx_rates.get_usd_value(counterparty.amount_unmatched, counterparty.source_currency)
-
-        # Matched value in USD
-        matched_usd = min(order_usd, counter_usd)
-        if matched_usd <= 0:
+        legs = [order, counterparty]
+        sized = await self._size_match(legs)
+        if sized is None:
             return None
-
-        # Convert matched USD back to each order's source currency
-        rate_to_order = await fx_rates.get_rate("USD", order.source_currency)
-        rate_to_counter = await fx_rates.get_rate("USD", counterparty.source_currency)
-        order_matched_in_source = round(matched_usd * rate_to_order, 2)
-        counter_matched_in_source = round(matched_usd * rate_to_counter, 2)
+        matched_usd, leg_amounts = sized
 
         # Get the FX rate between the two currencies
         fx_rate = await fx_rates.get_rate(order.source_currency, counterparty.source_currency)
 
-        fee = matched_usd * PROTOCOL_FEE
+        for leg, amount in zip(legs, leg_amounts):
+            await self._consume(leg, amount)
 
-        match_type = "direct" if (
-            abs(order_usd - counter_usd) < 0.01
-        ) else "partial"
+        match_type = "direct" if not (_is_open(order) or _is_open(counterparty)) else "partial"
 
         match = Match(
             id=_uuid(),
@@ -162,37 +227,12 @@ class MatchingEngine:
             order_id_2=counterparty.id,
             order_id_3=None,
             match_type=match_type,
-            amount=round(matched_usd, 2),
+            amount=float(matched_usd),
             exchange_rate=fx_rate,
-            protocol_fee=round(fee, 2),
+            protocol_fee=round(float(matched_usd) * PROTOCOL_FEE, 2),
             status="pending_execution",
         )
         self.db.add(match)
-
-        # Update order amounts in their own currencies
-        order.amount_matched += order_matched_in_source
-        order.amount_unmatched -= order_matched_in_source
-        counterparty.amount_matched += counter_matched_in_source
-        counterparty.amount_unmatched -= counter_matched_in_source
-
-        now = _utcnow()
-
-        if order.amount_unmatched <= 0:
-            order.amount_unmatched = 0.0
-            order.status = "fully_matched"
-            order.matched_at = now
-        else:
-            order.status = "partially_matched"
-
-        if counterparty.amount_unmatched <= 0:
-            counterparty.amount_unmatched = 0.0
-            counterparty.status = "fully_matched"
-            counterparty.matched_at = now
-        else:
-            counterparty.status = "partially_matched"
-
-        order.updated_at = now
-        counterparty.updated_at = now
 
         await self.db.flush()
         return match
@@ -210,11 +250,14 @@ class MatchingEngine:
         """
         matches = []
 
-        while order.amount_unmatched > 0:
+        while _is_open(order):
+            before = order.amount_unmatched
             match = await self.find_direct_match(order)
             if match is None:
                 break
             matches.append(match)
+            if order.amount_unmatched >= before:
+                break  # no progress: never loop on the same amounts
 
         return matches
 
@@ -231,7 +274,7 @@ class MatchingEngine:
         We build a directed graph of pending orders' currency flows and
         look for 3-node cycles that include the given order's pair.
         """
-        if order.amount_unmatched <= 0:
+        if not _is_open(order):
             return None
 
         src = order.source_currency
@@ -251,6 +294,8 @@ class MatchingEngine:
         # Build graph: currency -> {target_currency: [orders]}
         graph = defaultdict(lambda: defaultdict(list))
         for o in all_orders:
+            if _dec(o.amount_unmatched) < MIN_MATCH_USD * await self._usd_rate(o.source_currency):
+                continue  # too small to match
             graph[o.source_currency][o.target_currency].append(o)
 
         # Look for path: tgt -> mid -> src (to complete: src -> tgt -> mid -> src)
@@ -271,26 +316,10 @@ class MatchingEngine:
                     # three different currencies, so raw amounts are not
                     # comparable.
                     legs = [order, b_order, c_order]
-                    leg_usd = [
-                        await fx_rates.get_usd_value(o.amount_unmatched, o.source_currency)
-                        for o in legs
-                    ]
-                    matched_usd = min(leg_usd)
-
-                    if matched_usd <= 0:
+                    sized = await self._size_match(legs)
+                    if sized is None:
                         continue
-
-                    # Matched value expressed in each order's own currency
-                    leg_matched = []
-                    for o, o_usd in zip(legs, leg_usd):
-                        if o_usd - matched_usd < 0.01:
-                            leg_matched.append(o.amount_unmatched)  # fully consumed: avoid rounding dust
-                        else:
-                            leg_matched.append(
-                                round(matched_usd * await fx_rates.get_rate("USD", o.source_currency), 2)
-                            )
-
-                    fee = matched_usd * PROTOCOL_FEE
+                    matched_usd, leg_amounts = sized
 
                     match = Match(
                         id=_uuid(),
@@ -298,26 +327,15 @@ class MatchingEngine:
                         order_id_2=b_order.id,
                         order_id_3=c_order.id,
                         match_type="triangular",
-                        amount=round(matched_usd, 2),  # USD value, like direct matches
+                        amount=float(matched_usd),  # USD value, like direct matches
                         exchange_rate=await fx_rates.get_rate(src, tgt),
-                        protocol_fee=round(fee, 2),
+                        protocol_fee=round(float(matched_usd) * PROTOCOL_FEE, 2),
                         status="pending_execution",
                     )
                     self.db.add(match)
 
-                    now = _utcnow()
-
-                    # Update all three orders
-                    for o, amt in zip(legs, leg_matched):
-                        o.amount_matched += amt
-                        o.amount_unmatched -= amt
-                        o.updated_at = now
-                        if o.amount_unmatched <= 0:
-                            o.amount_unmatched = 0.0
-                            o.status = "fully_matched"
-                            o.matched_at = now
-                        else:
-                            o.status = "partially_matched"
+                    for leg, amount in zip(legs, leg_amounts):
+                        await self._consume(leg, amount)
 
                     await self.db.flush()
                     return match
@@ -337,64 +355,13 @@ class MatchingEngine:
 
         Args:
             order: The order with remaining unmatched amount.
-            remaining: Override the amount to fill. Defaults to order.amount_unmatched.
+            remaining: Override the amount to fill, in the order's source
+                currency. Defaults to order.amount_unmatched.
 
         Returns:
             LiquidityFill record if successful.
         """
-        fill_amount = remaining if remaining is not None else order.amount_unmatched
-        if fill_amount <= 0:
-            return None
-
-        # Find LP position in the target currency
-        lp_result = await self.db.execute(
-            select(LiquidityPosition)
-            .where(
-                LiquidityPosition.currency == order.target_currency,
-                LiquidityPosition.is_active == True,
-                LiquidityPosition.amount >= fill_amount,
-            )
-            .order_by(LiquidityPosition.amount.desc())
-            .limit(1)
-        )
-        position = lp_result.scalar_one_or_none()
-
-        if not position:
-            return None
-
-        spread = fill_amount * LP_SPREAD
-
-        fill = LiquidityFill(
-            id=_uuid(),
-            order_id=order.id,
-            lp_position_id=position.id,
-            amount=fill_amount,
-            spread_earned=spread,
-            status="settled",
-        )
-        self.db.add(fill)
-
-        # Update LP position
-        position.amount -= fill_amount
-        position.earned_fees += spread
-        if position.amount <= 0:
-            position.is_active = False
-            position.amount = 0.0
-
-        # Update order
-        order.amount_matched += fill_amount
-        order.amount_unmatched -= fill_amount
-        now = _utcnow()
-        order.updated_at = now
-        if order.amount_unmatched <= 0:
-            order.amount_unmatched = 0.0
-            order.status = "filled"
-            order.matched_at = now
-        else:
-            order.status = "partially_matched"
-
-        await self.db.flush()
-        return fill
+        return await self.liquidity_service.draw(order, remaining)
 
     # ------------------------------------------------------------------
     # Match execution: trigger local settlements
@@ -606,7 +573,7 @@ class MatchingEngine:
         pending_orders = list(result.scalars().all())
 
         for order in pending_orders:
-            if order.amount_unmatched <= 0:
+            if not _is_open(order):
                 continue
 
             # Try direct/partial matches
@@ -618,13 +585,13 @@ class MatchingEngine:
                     stats["partial_matches"] += 1
 
             # Try triangular if still unmatched
-            if order.amount_unmatched > 0:
+            if _is_open(order):
                 tri_match = await self.find_triangular_match(order)
                 if tri_match:
                     stats["triangular_matches"] += 1
 
             # Fill remaining from LP
-            if order.amount_unmatched > 0:
+            if _is_open(order):
                 fill = await self.fill_from_liquidity(order)
                 if fill:
                     stats["lp_fills"] += 1
